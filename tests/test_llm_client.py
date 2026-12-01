@@ -348,3 +348,79 @@ class TestAnthropic:
 
         with pytest.raises(LlmError, match="cut off"):
             await complete(client, max_output_tokens=100)
+
+
+_CLAUDE_ANSWER = {
+    "content": [{"type": "text", "text": '{"transactions": []}'}],
+    "stop_reason": "end_turn",
+}
+_SCHEMA = {
+    "type": "object",
+    "properties": {"transactions": {"type": "array"}},
+    "required": ["transactions"],
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.asyncio
+class TestClaudeHeldToAShape:
+    """Claude Sonnet 5.5 opened a statement's answer with a sentence about the
+    dates instead of JSON, and spent its whole allowance on one window; both
+    failed imports in production. A schema and no thinking stop both."""
+
+    async def test_a_schema_constrains_the_answer(self):
+        client, sent = wired("anthropic", _CLAUDE_ANSWER, budget=0)
+
+        await llm.complete_json(
+            client, system="s", user="u", max_output_tokens=100, schema=_SCHEMA
+        )
+
+        assert sent[0]["output_config"] == {
+            "effort": "low",
+            "format": {"type": "json_schema", "schema": _SCHEMA},
+        }
+
+    async def test_without_a_schema_nothing_changes(self):
+        client, sent = wired("anthropic", _CLAUDE_ANSWER, budget=0)
+
+        await complete(client, max_output_tokens=100)
+
+        assert sent[0]["output_config"] == {"effort": "low"}
+
+    async def test_sonnet_5_5_is_told_not_to_think(self):
+        # It rejects {"type": "disabled"}; between_tools is its off switch.
+        client, sent = wired(
+            "anthropic", _CLAUDE_ANSWER, budget=0, model="claude-sonnet-5-5"
+        )
+
+        await complete(client, max_output_tokens=100)
+
+        assert sent[0]["thinking"] == {"type": "between_tools"}
+
+    async def test_other_claude_models_get_no_thinking_field(self):
+        # An unchecked off switch could 400 on a model that refuses them all.
+        client, sent = wired("anthropic", _CLAUDE_ANSWER, budget=0, model="claude")
+
+        await complete(client, max_output_tokens=100)
+
+        assert "thinking" not in sent[0]
+
+    async def test_a_thinking_budget_leaves_sonnet_thinking(self):
+        client, sent = wired(
+            "anthropic", _CLAUDE_ANSWER, budget=2_048, model="claude-sonnet-5-5"
+        )
+
+        await complete(client, max_output_tokens=100)
+
+        assert "thinking" not in sent[0]
+
+    async def test_other_providers_are_asked_as_before(self):
+        client, sent = wired("openrouter", _answer("[]"), budget=0)
+
+        answer = await llm.complete_json(
+            client, system="s", user="u", max_output_tokens=100, schema=_SCHEMA
+        )
+
+        assert answer == "[]"
+        assert "response_format" not in sent[0]
+        assert "schema" not in json.dumps(sent[0])

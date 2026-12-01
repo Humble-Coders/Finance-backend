@@ -113,3 +113,33 @@ class TestNoFigureInTheWords:
 )
 def test_a_line_amount_is_read_whatever_the_model_wraps_it_in(written, bare):
     assert _bare_amount(written) == bare
+
+
+class TestHeldToAShape:
+    """Claude Sonnet 5.5 answered a setup request with something that was not
+    JSON; a model that can be held to a schema now is."""
+
+    class Model:
+        supports_schema = True
+
+        def __init__(self, answer: str) -> None:
+            self.answer = answer
+            self.schemas: list[dict] = []
+
+        async def complete(self, *, system, user, max_output_tokens, schema=None):
+            self.schemas.append(schema)
+            return self.answer
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("closing", ["note", "advice"])
+    async def test_the_schema_names_the_closing_field(self, closing):
+        from app.services import ai_budget
+
+        model = self.Model('{"lines": [], "%s": "Fine."}' % closing)
+        data = await ai_budget._ask(model, "rules", "{}", closing)
+
+        schema = model.schemas[0]
+        assert schema["required"] == ["lines", closing]
+        line = schema["properties"]["lines"]["items"]
+        assert line["properties"]["category"]["enum"] == list(ai_budget.SPENDING_SLUGS)
+        assert data[closing] == "Fine."

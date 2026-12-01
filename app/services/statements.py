@@ -48,7 +48,7 @@ import structlog
 
 from app.core.money import MoneyError, group_digits, normalize
 from app.models.enums import AccountKind, TransactionDirection
-from app.services.llm import LlmClient, LlmError
+from app.services.llm import LlmClient, LlmError, complete_json
 from app.services.statement_balance import reconcile, signed_balance
 
 __all__ = [
@@ -189,6 +189,45 @@ Rules:
 """
 
 _PROMPT_VERSION = "2026-11-24.1"
+
+# The answer's shape, for an adapter that can enforce one (Claude). The array
+# sits under a key because a schema's top level is an object; `_rows_from`
+# accepts it there or bare, as the other providers return it.
+_ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "transactions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "date": {"type": "string"},
+                    "description": {"type": "string"},
+                    "amount": {"type": "string"},
+                    "direction": {"type": "string", "enum": ["debit", "credit"]},
+                    "balance": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    "confidence": {"type": "integer"},
+                },
+                "required": [
+                    "date",
+                    "description",
+                    "amount",
+                    "direction",
+                    "balance",
+                    "confidence",
+                ],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["transactions"],
+    "additionalProperties": False,
+}
+
+# Output tokens one window may use. Claude Sonnet 5.5 spends about 80 tokens a
+# row, so a full window of a dense statement (some 130 rows) needs ~10,000; the
+# old 8,000 cut every such answer off and failed the import.
+WINDOW_OUTPUT_TOKENS = 16_000
 
 
 @dataclass(frozen=True)
@@ -451,6 +490,8 @@ def _rows_from(
     except ValueError:
         log.warning("statement_answer_not_json")
         return [], 0
+    if isinstance(payload, dict) and isinstance(payload.get("transactions"), list):
+        payload = payload["transactions"]
     if not isinstance(payload, list):
         return [], 0
 
@@ -614,12 +655,12 @@ async def parse_statement(
             if header
             else window
         )
-        answer = await client.complete(
+        answer = await complete_json(
+            client,
             system=_SYSTEM_PROMPT,
             user=prompt,
-            # Roughly four times the window's line count in tokens; JSON rows are
-            # much smaller than the text they came from.
-            max_output_tokens=8_000,
+            max_output_tokens=WINDOW_OUTPUT_TOKENS,
+            schema=_ANSWER_SCHEMA,
         )
         # Validated against the window, never against the prompt: a balance in
         # the header must not be able to vouch for an amount the model invented.

@@ -279,3 +279,54 @@ class TestEndToEnd:
         )
         assert outcome.rows[1].balance is None
         assert [row.direction for row in outcome.rows] == [CREDIT, CREDIT]
+
+
+class SchemaModel(FakeModel):
+    """A model that, like the Anthropic adapter, can be held to a schema."""
+
+    supports_schema = True
+
+    def __init__(self, *answers: str) -> None:
+        super().__init__(*answers)
+        self.schemas: list[dict | None] = []
+        self.budgets: list[int] = []
+
+    async def complete(
+        self, *, system: str, user: str, max_output_tokens: int, schema=None
+    ) -> str:
+        self.schemas.append(schema)
+        self.budgets.append(max_output_tokens)
+        return await super().complete(
+            system=system, user=user, max_output_tokens=max_output_tokens
+        )
+
+
+class TestHeldToAShape:
+    @pytest.mark.asyncio
+    async def test_a_model_that_can_is_given_the_schema(self):
+        model = SchemaModel(
+            json.dumps(
+                {"transactions": [item("450.00", "UPI-SWIGGY", "2026-08-14", "debit")]}
+            )
+        )
+        outcome = await parse_statement(model, CHEQUING, "INR")
+        schema = model.schemas[0]
+        assert schema["required"] == ["transactions"]
+        row = schema["properties"]["transactions"]["items"]
+        assert row["properties"]["direction"]["enum"] == ["debit", "credit"]
+        assert row["additionalProperties"] is False
+        # Wrapped under "transactions", the rows are still read.
+        assert [r.amount for r in outcome.rows] == ["450.00"]
+
+    @pytest.mark.asyncio
+    async def test_a_window_may_use_sixteen_thousand_tokens(self):
+        # 8,000 cut off every dense window Claude Sonnet 5.5 read.
+        model = SchemaModel(json.dumps({"transactions": []}))
+        await parse_statement(model, CHEQUING, "INR")
+        assert model.budgets == [16_000]
+
+    @pytest.mark.asyncio
+    async def test_a_bare_array_still_reads_for_other_models(self):
+        model = FakeModel(answer(item("450.00", "UPI-SWIGGY", "2026-08-14", "debit")))
+        outcome = await parse_statement(model, CHEQUING, "INR")
+        assert [r.amount for r in outcome.rows] == ["450.00"]

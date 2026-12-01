@@ -47,7 +47,7 @@ from app.models.setup import FinancialProfile
 from app.services import commitments
 from app.services.dashboard import figures_by_month, months_back
 from app.services.goals import monthly_need, project
-from app.services.llm import LlmClient, LlmError
+from app.services.llm import LlmClient, LlmError, complete_json
 
 log = structlog.get_logger()
 
@@ -564,9 +564,43 @@ async def stored(
     )
 
 
-async def _ask(client: LlmClient, system: str, user: str) -> dict:
-    raw = await client.complete(
-        system=system, user=user, max_output_tokens=MAX_OUTPUT_TOKENS
+def _answer_schema(closing: str) -> dict:
+    """The answer's shape, for an adapter that can enforce one (Claude).
+
+    `closing` is the free-text field after the lines: "note" for a setup
+    suggestion, "advice" for a review. Claude Sonnet 5.5 answered a setup
+    request with something that was not JSON; held to this, it cannot.
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "lines": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "category": {"type": "string", "enum": list(SPENDING_SLUGS)},
+                        "amount": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["category", "amount", "reason"],
+                    "additionalProperties": False,
+                },
+            },
+            closing: {"type": "string"},
+        },
+        "required": ["lines", closing],
+        "additionalProperties": False,
+    }
+
+
+async def _ask(client: LlmClient, system: str, user: str, closing: str) -> dict:
+    raw = await complete_json(
+        client,
+        system=system,
+        user=user,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        schema=_answer_schema(closing),
     )
     return _answer(raw)
 
@@ -646,7 +680,7 @@ async def suggest_setup(
     env = envelope(
         inputs.income, inputs.floors, inputs.debt_minimums, inputs.goals_need, currency
     )
-    data = await _ask(client, _RULES, _prompt(inputs, env))
+    data = await _ask(client, _RULES, _prompt(inputs, env), "note")
     amounts, reasons = _proposed(data, currency)
     _keep_usual(amounts, inputs.history)
     result = checked(env, amounts, reasons, currency)
@@ -698,7 +732,7 @@ async def review(
     env = envelope(
         inputs.income, inputs.floors, inputs.debt_minimums, inputs.goals_need, currency
     )
-    data = await _ask(client, _REVIEW_RULES, _prompt(inputs, env))
+    data = await _ask(client, _REVIEW_RULES, _prompt(inputs, env), "advice")
     amounts, reasons = _proposed(data, currency)
     _keep_usual(amounts, inputs.history)
     result = checked(env, amounts, reasons, currency)

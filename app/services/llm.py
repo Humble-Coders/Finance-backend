@@ -51,6 +51,7 @@ __all__ = [
     "Usage",
     "build_client",
     "close_client",
+    "complete_json",
     "estimate_cost",
     "register_adapter",
     "run_tools",
@@ -59,9 +60,11 @@ __all__ = [
 
 log = structlog.get_logger()
 
-# A model that has not answered in a minute is not about to. The caller holds an
-# HTTP request open while this runs, so the budget is the user's patience.
-DEFAULT_TIMEOUT_SECONDS = 60.0
+# Long enough for one full statement window: Claude Sonnet 5.5 writes about 220
+# tokens a second, so a window's 16,000-token allowance can take some 70
+# seconds. The statement's own 180-second budget (and the app's 210) still
+# bound the user's wait; this only stops one call being cut off mid-answer.
+DEFAULT_TIMEOUT_SECONDS = 90.0
 
 
 class LlmError(Exception):
@@ -423,6 +426,21 @@ ANTHROPIC_VERSION = "2026-10-21"
 _ANTHROPIC_OUTPUT = {"effort": "low"}
 
 
+def _anthropic_thinking_off(model: str) -> dict:
+    """The request field that stops a Claude model thinking, where one exists.
+
+    Thinking is billed as output and counts against `max_tokens`, so on a
+    statement it competes with the rows for the same allowance. Claude Sonnet
+    5.5 rejects `{"type": "disabled"}` with a 400; `between_tools` is its off
+    switch, and a call with no tools has no "between". Other current models
+    either refuse every off switch or have not been checked, so they are left
+    on low effort rather than sent a field that might 400.
+    """
+    if model.startswith("claude-sonnet-5-5"):
+        return {"thinking": {"type": "between_tools"}}
+    return {}
+
+
 def _check_stop(data: dict, model: str, max_output_tokens: int) -> None:
     reason = data.get("stop_reason")
     if reason == "max_tokens":
@@ -437,6 +455,7 @@ class _AnthropicClient:
     def __init__(self, settings: Settings) -> None:
         self._key = settings.llm_api_key
         self._model = settings.llm_model
+        self._thinking_off = settings.llm_thinking_budget <= 0
         self._base_url = (
             settings.llm_base_url or "https://api.anthropic.com/v1"
         ).rstrip("/")
@@ -453,13 +472,29 @@ class _AnthropicClient:
     async def aclose(self) -> None:
         await self._http.aclose()
 
-    async def complete(self, *, system: str, user: str, max_output_tokens: int) -> str:
-        payload = {
+    # Read by `complete_json`: this adapter can hold an answer to a schema.
+    supports_schema = True
+
+    async def complete(
+        self,
+        *,
+        system: str,
+        user: str,
+        max_output_tokens: int,
+        schema: dict | None = None,
+    ) -> str:
+        output: dict[str, Any] = dict(_ANTHROPIC_OUTPUT)
+        if schema is not None:
+            # Decoding is constrained to the schema: the answer is JSON of
+            # that shape, never a sentence about the statement before it.
+            output["format"] = {"type": "json_schema", "schema": schema}
+        payload: dict[str, Any] = {
             "model": self._model,
             "system": system,
             "messages": [{"role": "user", "content": user}],
             "max_tokens": max_output_tokens,
-            "output_config": _ANTHROPIC_OUTPUT,
+            "output_config": output,
+            **(_anthropic_thinking_off(self._model) if self._thinking_off else {}),
         }
         data = await _post(
             self._http,
@@ -715,6 +750,33 @@ _ADAPTERS: dict[str, type] = {
     "openrouter": _OpenAICompatibleClient,
     "anthropic": _AnthropicClient,
 }
+
+
+async def complete_json(
+    client: LlmClient,
+    *,
+    system: str,
+    user: str,
+    max_output_tokens: int,
+    schema: dict,
+) -> str:
+    """`complete`, with the answer held to `schema` where the adapter can.
+
+    The Anthropic adapter enforces it: without it, Claude Sonnet 5.5 sometimes
+    opened a statement's answer with a sentence about the dates instead of the
+    JSON, and that window's rows were lost. Other adapters are asked for the
+    shape in the prompt, as before, and their answers parsed leniently.
+    """
+    if getattr(client, "supports_schema", False):
+        return await client.complete(  # type: ignore[call-arg]
+            system=system,
+            user=user,
+            max_output_tokens=max_output_tokens,
+            schema=schema,
+        )
+    return await client.complete(
+        system=system, user=user, max_output_tokens=max_output_tokens
+    )
 
 
 def register_adapter(provider: str, factory: type) -> None:
